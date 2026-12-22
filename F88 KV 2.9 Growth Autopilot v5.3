@@ -1,0 +1,90 @@
+name: F88 KV 2.9 Growth Autopilot v5.3
+
+on:
+  schedule:
+    # 07:45 VN (00:45 UTC), 12:00 VN (05:00 UTC), 19:30 VN (12:30 UTC)
+    - cron: '45 0 * * *'
+    - cron: '0 5 * * *'
+    - cron: '30 12 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Bypass anti-spam cooldown (false recommended)'
+        required: false
+        default: 'false'
+        type: choice
+        options:
+          - 'false'
+          - 'true'
+
+concurrency:
+  group: f88-kv29-autopilot
+  cancel-in-progress: false
+
+jobs:
+  run-growth-wave:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Trigger chunked Growth Engine wave on Cloudflare Pages
+        env:
+          F88_ADMIN_SECRET: ${{ secrets.F88_ADMIN_SECRET }}
+          FORCE_RUN: ${{ inputs.force || 'false' }}
+        run: |
+          if [ -z "$F88_ADMIN_SECRET" ]; then
+            echo "::error::Missing repository secret F88_ADMIN_SECRET. Add it under Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+
+          API_URL="https://f88-kv29-thaibinh.pages.dev/cloud/run-now"
+          WAVE_ID=""
+          BATCH_START=0
+          BATCH_SIZE=4
+          FORCE_BOOL="false"
+          if [ "$FORCE_RUN" = "true" ]; then FORCE_BOOL="true"; fi
+
+          for STEP in 1 2 3 4 5 6; do
+            if [ -n "$WAVE_ID" ]; then
+              PAYLOAD=$(jq -nc --arg wid "$WAVE_ID" --argjson bs "$BATCH_START" --argjson bz "$BATCH_SIZE" \
+                '{waveId: $wid, batchStart: $bs, batchSize: $bz}')
+            else
+              PAYLOAD=$(jq -nc --argjson bz "$BATCH_SIZE" --argjson f "$FORCE_BOOL" \
+                '{batchStart: 0, batchSize: $bz, force: $f}')
+            fi
+
+            RESP=$(curl -sS -w "\n%{http_code}" -X POST "$API_URL" \
+              -H "Content-Type: application/json" \
+              -H "X-Admin-Secret: $F88_ADMIN_SECRET" \
+              -d "$PAYLOAD")
+            HTTP_CODE=$(echo "$RESP" | tail -n1)
+            BODY=$(echo "$RESP" | sed '$d')
+            echo "=== Batch $STEP (HTTP $HTTP_CODE) ==="
+            echo "$BODY" | jq . || echo "$BODY"
+
+            if [ "$HTTP_CODE" -lt 200 ] || [ "$HTTP_CODE" -ge 300 ]; then
+              echo "::error::Cloudflare endpoint returned HTTP $HTTP_CODE"
+              exit 1
+            fi
+
+            OK=$(echo "$BODY" | jq -r '.ok // false')
+            if [ "$OK" != "true" ]; then
+              echo "::error::Endpoint returned ok=false"
+              exit 1
+            fi
+
+            SKIPPED=$(echo "$BODY" | jq -r '.summary.skipped // false')
+            DONE=$(echo "$BODY" | jq -r '.summary.done // false')
+            if [ "$SKIPPED" = "true" ] || [ "$DONE" = "true" ]; then
+              echo "Wave finished (skipped=$SKIPPED, done=$DONE)."
+              exit 0
+            fi
+
+            WAVE_ID=$(echo "$BODY" | jq -r '.summary.waveId // empty')
+            BATCH_START=$(echo "$BODY" | jq -r '.summary.nextBatchStart // 0')
+            if [ -z "$WAVE_ID" ]; then
+              echo "No continuation waveId returned; stopping."
+              exit 0
+            fi
+            sleep 3
+          done
+          echo "Reached max batch iterations."
